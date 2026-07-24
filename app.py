@@ -8,10 +8,16 @@ Each request builds a fresh in-memory DuckDB (full isolation of candidate SQL).
 Run locally:
     ./.venv/bin/uvicorn app:app --host 127.0.0.1 --port 8000 --reload
 
-SECURITY (local-only, known gap): candidate SQL runs unrestricted. Before this
-endpoint is exposed to any untrusted input (e.g. wired into Dify), it MUST get
-guardrails: disable DuckDB file access (so read_csv can't reach the expected/
-answer keys), an execution timeout, and read-only enforcement. See README.
+SECURITY: candidate SQL runs under three guardrails (see run_query.py):
+  1. file access disabled  (load_dataset locks the connection; no read_csv of
+     the expected/ answer keys or any file)
+  2. execution timeout     (run_candidate_query cancels overruns; default 5s,
+     PULSEPOINT_QUERY_TIMEOUT env var)
+  3. read-only             (only SELECT statements; DDL/DML rejected)
+A final query rejected by a guardrail is reported as overall="blocked"; a
+genuine SQL error (syntax, unknown table/column) is overall="query_error". The
+reason is in `error` either way. The distinction matters downstream: a block may
+be worth flagging as suspicious, a query_error is likely an honest mistake.
 """
 from typing import Literal, Optional
 
@@ -66,6 +72,30 @@ def serialize_result(res, key_cols):
     }
 
 
+def _err_msg(e):
+    """Human-readable message for a failed/blocked candidate query. Guardrail
+    violations already carry a clear message; DuckDB errors get their type."""
+    if isinstance(e, engine.GuardrailError):
+        return str(e)
+    return f"{type(e).__name__}: {e}"
+
+
+def _failure_status(e):
+    """Classify why a candidate query produced no result set:
+      - "blocked"     -> rejected by a security guardrail (file access,
+                         read-only, timeout). Policy violation, not a SQL bug;
+                         may warrant flagging as suspicious.
+      - "query_error" -> a genuine DuckDB error (syntax, unknown table/column,
+                         type mismatch). An honest SQL mistake.
+    """
+    return "blocked" if isinstance(e, engine.GuardrailError) else "query_error"
+
+
+# Errors that mean "this candidate query did not produce a result set":
+# guardrail blocks (GuardrailError) plus genuine DuckDB errors.
+QUERY_FAILURES = (engine.GuardrailError, duckdb.Error)
+
+
 @app.get("/health")
 def health():
     return {"status": "ok"}
@@ -75,15 +105,17 @@ def health():
 def grade(req: GradeRequest):
     con = engine.load_dataset()
     try:
-        # --- Final report (hard pass/fail). A failure here is query_error. ---
+        # --- Final report (hard pass/fail). A failure here ends the request. ---
+        # A guardrail block -> "blocked"; a genuine SQL error -> "query_error".
+        # The reason is in `error` either way.
         try:
             final_res = engine.grade_final_report(con, req.sql, req.milestone)
-        except duckdb.Error as e:
+        except QUERY_FAILURES as e:
             return {
-                "overall": "query_error",
+                "overall": _failure_status(e),
                 "final_report": None,
                 "intermediate_diagnostic": None,
-                "error": f"{type(e).__name__}: {e}",
+                "error": _err_msg(e),
             }
         final_json = serialize_result(final_res, engine.FINAL_REPORT_KEY)
 
@@ -93,8 +125,8 @@ def grade(req: GradeRequest):
         if req.intermediate_sql:
             try:
                 inter_res = engine.grade_intermediate(con, req.intermediate_sql)
-            except duckdb.Error as e:
-                inter_json = {"passed": None, "error": f"{type(e).__name__}: {e}"}
+            except QUERY_FAILURES as e:
+                inter_json = {"passed": None, "status": _failure_status(e), "error": _err_msg(e)}
             else:
                 inter_json = serialize_result(inter_res, engine.VENDOR_TABLE4_KEY)
                 inter_json["error"] = None

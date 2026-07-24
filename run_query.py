@@ -23,10 +23,35 @@ import argparse
 import csv
 import os
 import sys
+import threading
 
 import duckdb
 
 import comparator
+
+# Max wall-clock a single candidate query may run before being cancelled.
+# Override with the PULSEPOINT_QUERY_TIMEOUT env var (seconds).
+DEFAULT_QUERY_TIMEOUT_S = float(os.environ.get("PULSEPOINT_QUERY_TIMEOUT", "5"))
+
+
+class GuardrailError(Exception):
+    """A candidate query was rejected or cancelled by a security guardrail.
+
+    Distinct from duckdb.Error (a genuine SQL bug/syntax error): a GuardrailError
+    means the query was blocked by policy, not that the SQL was malformed.
+    """
+
+
+class QueryTimeout(GuardrailError):
+    """Candidate query exceeded the execution timeout."""
+
+
+class DisallowedStatement(GuardrailError):
+    """Candidate query contained a non-SELECT (DDL/DML) statement."""
+
+
+class FileAccessBlocked(GuardrailError):
+    """Candidate query tried to access the filesystem (file access is disabled)."""
 
 RAW_CSV = "data/vendor_table3_raw.csv"
 RAW_TABLE = "vendor_table3_raw"
@@ -103,23 +128,111 @@ def _columns_struct(cols):
     return "{" + ", ".join(f"'{n}': '{t}'" for n, t in cols.items()) + "}"
 
 
-def load_dataset(csv_path=RAW_CSV, table=RAW_TABLE, columns=RAW_COLUMNS):
-    """Create an in-memory DuckDB connection with the raw vendor table loaded."""
+def _lock_down(con):
+    """Disable all external/file-system access before candidate SQL runs, so a
+    candidate cannot read_csv() the expected/ answer keys or any other file.
+
+    This is irreversible for the life of the connection (DuckDB does not allow
+    re-enabling external access once disabled), so a candidate cannot turn it
+    back on. Must be called AFTER the dataset has been loaded from CSV.
+    """
+    con.execute("SET enable_external_access=false")
+
+
+def load_dataset(csv_path=RAW_CSV, table=RAW_TABLE, columns=RAW_COLUMNS, secure=True):
+    """Create an in-memory DuckDB connection with the raw vendor table loaded.
+
+    secure=True (default) locks the connection down (no file access) after
+    loading — this is what all candidate-facing grading uses. secure=False is
+    for trusted internal use only (e.g. building test fixtures that must read
+    other CSVs); never expose a non-secure connection to candidate SQL.
+    """
     con = duckdb.connect(":memory:")
     con.execute(
         f"CREATE TABLE {table} AS "
         f"SELECT * FROM read_csv('{csv_path}', header=true, "
         f"columns={_columns_struct(columns)}, nullstr='')"
     )
+    if secure:
+        _lock_down(con)
     return con
 
 
 def run_query(con, sql):
-    """Execute arbitrary SQL and return (column_names, rows)."""
+    """Execute arbitrary SQL and return (column_names, rows). Trusted callers
+    only (no guardrails) — candidate SQL must go through run_candidate_query."""
     rel = con.execute(sql)
     columns = [d[0] for d in rel.description] if rel.description else []
     rows = rel.fetchall()
     return columns, rows
+
+
+def _assert_read_only(con, sql):
+    """Reject candidate SQL that contains any non-SELECT statement.
+
+    Uses DuckDB's own parser (extract_statements) rather than regex, so every
+    statement's type is known exactly. Only StatementType.SELECT is allowed;
+    CREATE/DROP/INSERT/UPDATE/DELETE/ALTER/COPY/ATTACH/PRAGMA/SET/etc. are all
+    rejected before execution. Malformed SQL is left to fail at execution with
+    its real parser error (reported as a query error, not a guardrail block).
+    """
+    try:
+        statements = con.extract_statements(sql)
+    except duckdb.Error:
+        return  # genuinely invalid SQL; let execution surface the parser error
+    for st in statements:
+        if st.type != duckdb.StatementType.SELECT:
+            kind = str(st.type).split(".")[-1]
+            raise DisallowedStatement(
+                f"Only read-only SELECT statements are allowed; found a {kind} statement. "
+                f"DDL/DML (CREATE, DROP, INSERT, UPDATE, DELETE, ALTER, ...) is blocked."
+            )
+
+
+def run_candidate_query(con, sql, timeout=None):
+    """Execute candidate SQL under the security guardrails and return
+    (column_names, rows).
+
+    Enforces:
+      - read-only: only SELECT statements are allowed (raises DisallowedStatement)
+      - timeout: the query is cancelled after `timeout` seconds (raises QueryTimeout)
+
+    File access is already disabled at the connection level (see load_dataset).
+    """
+    if timeout is None:
+        timeout = DEFAULT_QUERY_TIMEOUT_S
+
+    _assert_read_only(con, sql)
+
+    # DuckDB has no statement timeout, so run in a worker thread and interrupt
+    # it from here if it overruns. The connection is single-use per request, so
+    # leaving it in an interrupted state afterward is fine.
+    box = {}
+
+    def work():
+        try:
+            rel = con.execute(sql)
+            box["columns"] = [d[0] for d in rel.description] if rel.description else []
+            box["rows"] = rel.fetchall()
+        except BaseException as e:  # capture DuckDB errors and the interrupt
+            box["error"] = e
+
+    worker = threading.Thread(target=work, daemon=True)
+    worker.start()
+    worker.join(timeout)
+    if worker.is_alive():
+        con.interrupt()      # asks DuckDB to abort the running query
+        worker.join()        # let the worker unwind before we return
+        raise QueryTimeout(f"Query exceeded the {timeout:g}s execution timeout and was cancelled")
+    if "error" in box:
+        err = box["error"]
+        # A permission error here means the query tried to touch the filesystem
+        # (external access is disabled) — reclassify as a guardrail block rather
+        # than a generic SQL error.
+        if isinstance(err, duckdb.PermissionException):
+            raise FileAccessBlocked(f"File access is disabled by guardrail: {err}") from err
+        raise err
+    return box["columns"], box["rows"]
 
 
 def load_expected(path):
@@ -130,8 +243,8 @@ def load_expected(path):
 # --------------------------------------------------------------------------
 # Grading
 # --------------------------------------------------------------------------
-def grade_final_report(con, sql, milestone, expected_dir=EXPECTED_DIR):
-    columns, rows = run_query(con, sql)
+def grade_final_report(con, sql, milestone, expected_dir=EXPECTED_DIR, timeout=None):
+    columns, rows = run_candidate_query(con, sql, timeout=timeout)
     expected = load_expected(os.path.join(expected_dir, "final_report.csv"))
     return comparator.compare_result(
         expected_rows=expected,
@@ -144,8 +257,8 @@ def grade_final_report(con, sql, milestone, expected_dir=EXPECTED_DIR):
     )
 
 
-def grade_intermediate(con, sql, expected_dir=EXPECTED_DIR):
-    columns, rows = run_query(con, sql)
+def grade_intermediate(con, sql, expected_dir=EXPECTED_DIR, timeout=None):
+    columns, rows = run_candidate_query(con, sql, timeout=timeout)
     expected = load_expected(os.path.join(expected_dir, "vendor_table4.csv"))
     return comparator.compare_result(
         expected_rows=expected,

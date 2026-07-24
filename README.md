@@ -72,18 +72,22 @@ Response (always HTTP 200 unless the request body itself is invalid → 422):
 
 ```json
 {
-  "overall": "pass | fail | pass_with_warning | query_error",
+  "overall": "pass | fail | pass_with_warning | query_error | blocked",
   "final_report": { "passed": true, "cell_mismatches": [ ... ], "...": "..." },
   "intermediate_diagnostic": { "passed": false, "error": null, "...": "..." },
   "error": null
 }
 ```
 
-- `overall` is driven by the **final report** only. `query_error` means the
-  final-report SQL failed to execute (`final_report` is then `null`).
-- A broken *optional* `intermediate_sql` does **not** produce `query_error`; its
-  message lands in `intermediate_diagnostic.error`, and `overall` becomes
-  `pass_with_warning` if the final report passed.
+- `overall` is driven by the **final report** only. When the final query
+  produces no result set (`final_report` is `null`), the reason is in `error`:
+  - `query_error` = a genuine DuckDB error (syntax, unknown table/column, type
+    mismatch) — likely an honest SQL mistake.
+  - `blocked` = rejected by a security guardrail (file access, read-only, or
+    timeout) — a policy violation that may be worth flagging as suspicious.
+- A broken *optional* `intermediate_sql` never changes `overall`; its message
+  lands in `intermediate_diagnostic.error` (with `status` = `query_error` or
+  `blocked`), and `overall` becomes `pass_with_warning` if the final report passed.
 - `pass_with_warning` = final columns correct, but the intermediate diagnostic
   mismatched or failed to run (final numbers may be right for the wrong reasons).
 
@@ -114,25 +118,32 @@ Comparison is **semantic**, not string-based:
 - The `--intermediate-*` diagnostic is keyed on
   `user_id + day + session_idx_in_day` and only ever produces a **warning**.
 
-## ⚠️ Known security gap — MUST fix before any untrusted input (e.g. Dify)
+## Security guardrails
 
-The API executes candidate SQL **unrestricted**. This is acceptable *only*
-because it currently runs locally with a trusted single operator. Before this
-endpoint is reachable by any untrusted input — explicitly including wiring it
-into Dify — the following are **hard requirements**, not nice-to-haves:
+Candidate SQL runs under three guardrails (in `run_query.py`), each with an
+explicit test in `test_security.py`:
 
-1. **Disable DuckDB file access** — a candidate can otherwise
-   `read_csv('expected/final_report.csv')` to copy the answer key, or read other
-   files on disk. (e.g. `SET enable_external_access=false;` and/or a locked-down
-   filesystem, so `read_csv`/`read_parquet`/`glob` cannot reach `expected/`.)
-2. **Execution timeout** — bound runtime so a pathological query can't hang the
-   service.
-3. **Read-only enforcement** — no `CREATE`/`DROP`/`INSERT` reaching real files.
-   The fresh-per-request in-memory DB already contains blast radius, but make it
-   explicit.
+1. **File access disabled** — `load_dataset()` loads the CSV, then
+   `SET enable_external_access=false` (irreversible for that connection). A
+   candidate cannot `read_csv('expected/final_report.csv')` the answer key,
+   read `/etc/passwd`, or `glob` the filesystem. Already-loaded tables stay
+   queryable.
+2. **Execution timeout** — `run_candidate_query()` runs the query in a worker
+   thread and `con.interrupt()`s it if it overruns. Default 5s; override with
+   the `PULSEPOINT_QUERY_TIMEOUT` env var (seconds).
+3. **Read-only** — DuckDB's parser (`extract_statements`) is used to allow only
+   `SELECT`; any `CREATE`/`DROP`/`INSERT`/`UPDATE`/`DELETE`/`ALTER`/`COPY`/
+   `ATTACH`/`SET`/etc. — including as a second statement (`SELECT 1; DROP ...`) —
+   is rejected before execution.
 
-Until these land, do not expose the port beyond localhost or feed it SQL from
-anyone but the operator.
+Over HTTP, a **final** query rejected by any guardrail returns
+`overall: "blocked"` (distinct from `"query_error"` for genuine SQL errors),
+with the reason in `error`. A blocked **intermediate** query goes to
+`intermediate_diagnostic.error` (with `status: "blocked"`) and does not flip
+`overall`.
+
+Remaining hardening to consider before broad exposure: rate limiting, request
+size limits, and binding to localhost only (do not expose the port publicly).
 
 ## Files
 
@@ -140,4 +151,5 @@ anyone but the operator.
 - `comparator.py` — pure semantic comparison engine (no DuckDB dependency)
 - `app.py` — FastAPI local grading API (`POST /grade`)
 - `extract_data.py` — one-time xlsx → CSV extractor
-- `test_grading.py` — regression tests (`./.venv/bin/python test_grading.py`)
+- `test_grading.py` — grading regression tests (`./.venv/bin/python test_grading.py`)
+- `test_security.py` — security guardrail tests (`./.venv/bin/python test_security.py`)

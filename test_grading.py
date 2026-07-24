@@ -12,7 +12,9 @@ import sys
 import comparator
 import run_query as rq
 
-con = rq.load_dataset()
+# Fixtures are built by reading the expected CSVs, which requires file access,
+# so this trusted internal harness uses a non-secure connection on purpose.
+con = rq.load_dataset(secure=False)
 results = []
 
 
