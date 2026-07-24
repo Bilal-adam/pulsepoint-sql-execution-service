@@ -9,7 +9,7 @@ production version may support multiple engines (e.g. MySQL, BigQuery).
 
 ```bash
 python3 -m venv .venv
-./.venv/bin/python -m pip install duckdb openpyxl
+./.venv/bin/python -m pip install -r requirements.txt
 ./.venv/bin/python extract_data.py   # (re)build CSVs from data/Data.xlsx
 ```
 
@@ -55,10 +55,18 @@ Exit codes: `0` pass, `1` fail, `2` query error (SQL bug), `3` blocked (guardrai
 (full isolation of candidate SQL).
 
 ```bash
+export PULSEPOINT_API_KEY="$(openssl rand -hex 24)"   # required for /grade
 ./.venv/bin/uvicorn app:app --host 127.0.0.1 --port 8000 --reload
 ```
 
-`POST /grade`
+**Auth:** `POST /grade` requires an `X-API-Key` header matching the
+`PULSEPOINT_API_KEY` env var. This is **mandatory before exposing the service**
+(tunnel, Dify, etc.): the response diffs echo expected answer-key values, so an
+unauthenticated public endpoint would leak the answer keys. If the env var is
+unset, `/grade` fails closed with `503`; a missing/wrong key returns `401`.
+`GET /health` needs no key.
+
+`POST /grade`  (header: `X-API-Key: <key>`)
 
 ```json
 {
@@ -152,4 +160,5 @@ size limits, and binding to localhost only (do not expose the port publicly).
 - `app.py` — FastAPI local grading API (`POST /grade`)
 - `extract_data.py` — one-time xlsx → CSV extractor
 - `test_grading.py` — grading regression tests (`./.venv/bin/python test_grading.py`)
-- `test_security.py` — security guardrail tests (`./.venv/bin/python test_security.py`)
+- `test_security.py` — security guardrail + auth tests (`./.venv/bin/python test_security.py`)
+- `requirements.txt` — pinned dependencies

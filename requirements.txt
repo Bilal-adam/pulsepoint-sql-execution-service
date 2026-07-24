@@ -1,0 +1,13 @@
+# Pinned to the versions in the working venv (Python 3.9).
+# Install:  python3 -m venv .venv && ./.venv/bin/pip install -r requirements.txt
+
+# Core: grading engine + HTTP API
+duckdb==1.4.5
+fastapi==0.128.8
+uvicorn[standard]==0.39.0
+
+# Data prep: extract_data.py reads Data.xlsx
+openpyxl==3.1.5
+
+# Tests: fastapi TestClient (test_security.py) needs httpx
+httpx==0.28.1

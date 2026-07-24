@@ -223,5 +223,36 @@ check("file read -> exit 3 (blocked)",
       cli_exit("SELECT * FROM read_csv('expected/final_report.csv')") == 3)
 
 
+# =========================================================================
+# API auth: /grade requires a valid X-API-Key header (protects answer keys,
+# which the response diffs would otherwise leak).
+# =========================================================================
+import os
+
+from fastapi.testclient import TestClient
+
+print("\nAPI auth (X-API-Key):")
+
+os.environ["PULSEPOINT_API_KEY"] = "test-secret-123"
+client = TestClient(app.app)
+GOOD_BODY = {"milestone": "basic", "sql": CORRECT_BASIC}
+
+check("health is open, no key needed -> 200",
+      client.get("/health").status_code == 200)
+check("no X-API-Key -> 401",
+      client.post("/grade", json=GOOD_BODY).status_code == 401)
+check("wrong X-API-Key -> 401",
+      client.post("/grade", json=GOOD_BODY, headers={"X-API-Key": "nope"}).status_code == 401)
+
+r = client.post("/grade", json=GOOD_BODY, headers={"X-API-Key": "test-secret-123"})
+check("correct X-API-Key -> 200", r.status_code == 200)
+check("authorized request grades normally (overall=pass)", r.json().get("overall") == "pass")
+
+del os.environ["PULSEPOINT_API_KEY"]
+check("key unset on server -> 503 (fail closed)",
+      client.post("/grade", json=GOOD_BODY, headers={"X-API-Key": "x"}).status_code == 503)
+os.environ["PULSEPOINT_API_KEY"] = "test-secret-123"
+
+
 print("\n" + ("ALL PASSED" if all(results) else "FAILURES PRESENT"))
 sys.exit(0 if all(results) else 1)

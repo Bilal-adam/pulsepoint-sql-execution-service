@@ -18,16 +18,46 @@ A final query rejected by a guardrail is reported as overall="blocked"; a
 genuine SQL error (syntax, unknown table/column) is overall="query_error". The
 reason is in `error` either way. The distinction matters downstream: a block may
 be worth flagging as suspicious, a query_error is likely an honest mistake.
+
+AUTH: POST /grade requires an `X-API-Key` header matching the PULSEPOINT_API_KEY
+env var. This is required before exposing the service (e.g. via a tunnel to
+Dify): the response echoes expected answer-key values in its diffs, so an
+unauthenticated public endpoint would leak the answer keys. If PULSEPOINT_API_KEY
+is unset, /grade fails closed with 503. /health needs no key.
 """
+import hmac
+import os
 from typing import Literal, Optional
 
 import duckdb
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI, Header, HTTPException
 from pydantic import BaseModel
 
 import run_query as engine
 
-app = FastAPI(title="PulsePoint SQL Grading API", version="1.0.0")
+app = FastAPI(title="PulsePoint SQL Grading API", version="1.1.0")
+
+API_KEY_HEADER = "X-API-Key"
+
+
+def require_api_key(x_api_key: Optional[str] = Header(default=None, alias=API_KEY_HEADER)):
+    """FastAPI dependency: require a valid X-API-Key header.
+
+    Reads the expected key from PULSEPOINT_API_KEY at request time. Fails closed:
+    if the server has no key configured, /grade is unavailable (503) rather than
+    silently open. Uses a constant-time compare.
+    """
+    expected = os.environ.get("PULSEPOINT_API_KEY")
+    if not expected:
+        raise HTTPException(status_code=503, detail="Server misconfigured: PULSEPOINT_API_KEY is not set")
+    if not x_api_key or not hmac.compare_digest(x_api_key, expected):
+        raise HTTPException(status_code=401, detail="Missing or invalid API key")
+
+
+class GradeRequest(BaseModel):
+    milestone: Literal["basic", "intermediate", "advanced"]
+    sql: str
+    intermediate_sql: Optional[str] = None
 
 
 class GradeRequest(BaseModel):
@@ -101,7 +131,7 @@ def health():
     return {"status": "ok"}
 
 
-@app.post("/grade")
+@app.post("/grade", dependencies=[Depends(require_api_key)])
 def grade(req: GradeRequest):
     con = engine.load_dataset()
     try:
