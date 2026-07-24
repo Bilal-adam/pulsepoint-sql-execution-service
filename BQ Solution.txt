@@ -1,0 +1,267 @@
+CREATE OR REPLACE TABLE `pulsepoint-dataanalytics.usercbakliwal.vendor_table3` (
+  day  DATE NOT NULL,
+  user_id       STRING NOT NULL,
+  device        STRING,
+  vendor_batch_id STRING NOT NULL,
+  ingestion_date  DATETIME,        -- provided by vendor
+  region        STRING,
+  app_version   STRING,
+  is_internal   BOOL DEFAULT FALSE
+);
+
+-- Inserting Data
+INSERT INTO `pulsepoint-dataanalytics.usercbakliwal.vendor_table3`
+  (day,user_id,device,vendor_batch_id,ingestion_date,region,app_version,is_internal)
+VALUES
+  ('2021-01-01','1XesY',' desktop |desktop|TV|',  'B1', DATETIME '2021-01-01 08:00:00','US','1.0.0',FALSE),
+  ('2021-01-01','1XesY','tv|MOBILE', 'B2', DATETIME '2021-01-01 13:05:00','US','1.0.0',FALSE),
+  ('2021-01-02','1XesY','mobile| mobile | tv | mobile | desktop', 'B3', DATETIME '2021-01-02 09:05:00','US','1.0.1',FALSE),
+  ('2021-01-02','1XesY','tablet|tablet|desktop',  'B7', DATETIME '2021-01-02 17:00:00','US','1.0.1',FALSE),
+  ('2021-01-03','1XesY','mobile|tv|tv||', 'B4', DATETIME '2021-01-03 08:05:00','US','1.0.1',FALSE),
+  ('2021-01-04','1XesY','desktop|UNKNOWN',  'B5', DATETIME '2021-01-04 15:00:00','US','1.0.2',FALSE),
+  ('2021-01-05','1XesY','desktop| desktop |TV|mobile|desktop| mobile |mobile|','B6', DATETIME '2021-01-05 10:00:00','US','1.0.2',FALSE),
+
+  ('2021-01-01','2e55L','mobile|desktop', 'C1', DATETIME '2021-01-01 09:00:00','IN','2.0.0',FALSE),
+  ('2021-01-01','2e55L','tv|desktop|desktop', 'C2', DATETIME '2021-01-01 10:00:00','IN','2.0.0',FALSE),
+  ('2021-01-02','2e55L','mobile',  'C3', DATETIME '2021-01-02 11:00:00','IN','2.0.2',FALSE),
+  ('2021-01-03','2e55L','desktop', 'C4', DATETIME '2021-01-03 09:00:00','IN','2.0.2',FALSE),
+  ('2021-01-03','2e55L','desktop|tv|tv|desktop|mobile|tv|desktop','C5', DATETIME '2021-01-03 12:00:00','IN','2.0.2',FALSE),
+
+  ('2021-01-02','3qyca','tv| desktop |desktop | tv',  'D1', DATETIME '2021-01-02 07:00:00','GB','3.0.0',FALSE),
+  ('2021-01-03','3qyca','mobile|mobile|mobile',   'D2', NULL,'GB','3.0.0',FALSE),
+  ('2021-01-03','3qyca','mobile|mobile',  'D3', NULL,'GB','3.0.0',FALSE),
+  ('2021-01-03','3qyca',' mobile | mobile | desktop | mobile ',   'D4', NULL,'GB','3.0.0',FALSE),
+  ('2021-01-05','3qyca','mobile|tv|tv|tv',  'D5', DATETIME '2021-01-05 06:00:00','GB','3.0.1',FALSE),
+
+  ('2021-01-05','BOT01','desktop|mobile', 'Z9', DATETIME '2021-01-05 22:00:00','US','1.0.0',TRUE);
+
+--------------------------------------------
+--pulling data from table3
+select * from pulsepoint-dataanalytics.usercbakliwal.vendor_table3;
+--------------------------------------------
+CREATE OR REPLACE TABLE pulsepoint-dataanalytics.usercbakliwal.vendor_table4 AS
+
+WITH base AS (
+  SELECT
+      day,
+      user_id,
+      vendor_batch_id,
+      ingestion_date,
+      region,
+      app_version,
+      -- Trim leading/trailing pipes, remove spaces around |, collapse runs of ||
+      REGEXP_REPLACE( REGEXP_REPLACE(TRIM(COALESCE(device, ''), '|'), r'\s*\|\s*', '|'), r'\|{2,}', '|' ) AS device_clean
+  FROM  pulsepoint-dataanalytics.usercbakliwal.vendor_table3
+  WHERE is_internal = FALSE
+),
+exploded AS (
+  SELECT
+      b.day,
+      b.user_id,
+      b.vendor_batch_id,
+      b.ingestion_date,
+      b.region,
+      b.app_version,
+      LOWER(TRIM(token)) AS device_token,
+      pos + 1 AS pos_in_row
+  FROM base b,
+   UNNEST(SPLIT(b.device_clean, '|')) AS token WITH OFFSET AS pos
+   -- removing garbage values
+  WHERE NULLIF(TRIM(token), '') IS NOT NULL
+    AND LOWER(TRIM(token)) NOT IN ('unknown','na','null')
+),
+ord AS (
+  SELECT
+      e.*,
+      ROW_NUMBER() OVER (
+        PARTITION BY e.user_id, e.day
+        ORDER BY (e.ingestion_date IS NULL), e.ingestion_date, e.vendor_batch_id, e.pos_in_row ) AS seq_in_day
+  FROM exploded e
+),
+-- deduping
+dedup AS (
+  SELECT
+      o.*,
+      LAG(o.device_token) OVER (
+        PARTITION BY o.user_id, o.day
+        ORDER BY o.seq_in_day
+      ) AS prev_token
+  FROM ord o
+),
+kept AS (
+  SELECT *
+  FROM dedup
+  WHERE prev_token IS NULL OR prev_token <> device_token
+),
+-- reindexing
+normalized AS (
+  SELECT
+      day,
+      user_id,
+      ROW_NUMBER() OVER (
+        PARTITION BY user_id, day
+        ORDER BY (ingestion_date IS NULL), ingestion_date, vendor_batch_id, seq_in_day ) AS session_idx_in_day,
+      device_token AS device,
+      vendor_batch_id,
+      ingestion_date,
+      region,
+      app_version
+  FROM kept
+)
+SELECT * FROM normalized
+ORDER BY user_id, day, session_idx_in_day;
+
+
+--------------------------------------------
+-- pulling data from table4
+select * from `pulsepoint-dataanalytics.usercbakliwal.vendor_table4`;
+
+--------------------------------------------
+
+CREATE OR REPLACE TABLE pulsepoint-dataanalytics.usercbakliwal.vendor_output_report AS
+WITH per_day as (
+  SELECT user_id, day,
+         COUNT(*)                       as sessions_in_day,
+         COUNT(DISTINCT device)         as day_distinct_devices
+  FROM pulsepoint-dataanalytics.usercbakliwal.vendor_table4
+  GROUP BY user_id, day
+),
+
+-- Full timeline with previous device to compute transitions & streaks
+timeline as (
+  SELECT
+      c.*,
+      ROW_NUMBER() OVER (
+        PARTITION BY user_id
+        ORDER BY day, session_idx_in_day
+      ) as global_idx,
+      LAG(device) OVER (
+        PARTITION BY user_id
+        ORDER BY day, session_idx_in_day
+      ) as prev_device
+  FROM pulsepoint-dataanalytics.usercbakliwal.vendor_table4 c
+),
+
+transitions as (
+  SELECT
+      t.*,
+      CASE WHEN t.prev_device IS NOT NULL AND t.prev_device <> t.device THEN 1 ELSE 0 END as is_switch,
+      CASE WHEN t.prev_device IS NOT NULL THEN CONCAT(t.prev_device,'->',t.device) END       as transition
+  FROM timeline t
+),
+
+-- Device counts per user
+device_counts as (
+  SELECT user_id, device, COUNT(*) as cnt
+  FROM pulsepoint-dataanalytics.usercbakliwal.vendor_table4
+  GROUP BY user_id, device
+),
+
+device_ranks as (
+  SELECT
+      user_id, device, cnt,
+      DENSE_RANK() OVER (PARTITION BY user_id ORDER BY cnt DESC) as rnk
+  FROM device_counts
+),
+
+top_device as (
+  SELECT
+      user_id,
+      STRING_AGG(device, '|' ORDER BY device) as max_device,
+      MAX(cnt) as max_device_sessions
+  FROM device_ranks
+  WHERE rnk = 1
+  GROUP BY user_id
+),
+-- Most common transitions
+trans_counts as (
+  SELECT user_id, transition, COUNT(*) as cnt
+  FROM transitions
+  WHERE transition IS NOT NULL
+  GROUP BY user_id, transition
+),
+trans_ranks as (
+  SELECT
+      user_id, transition, cnt,
+      DENSE_RANK() OVER (PARTITION BY user_id ORDER BY cnt DESC) as rnk
+  FROM trans_counts
+),
+top_transition as (
+  SELECT
+      user_id,
+      STRING_AGG(transition, '|' ORDER BY transition) as top_transition,
+      MAX(cnt) as top_transition_count
+  FROM trans_ranks
+  WHERE rnk = 1
+  GROUP BY user_id
+),
+-- Longest same device streak across the full timeline 
+streak_groups as (
+  SELECT
+      user_id, device,
+      SUM(CASE WHEN prev_device IS NULL OR prev_device <> device THEN 1 ELSE 0 END)
+          OVER (PARTITION BY user_id ORDER BY day, session_idx_in_day) as grp
+  FROM transitions
+),
+streak_lengths as (
+  SELECT user_id, device, grp, COUNT(*) as streak_len
+  FROM streak_groups
+  GROUP BY user_id, device, grp
+),
+longest_streak as (
+  SELECT user_id, MAX(streak_len) as longest_same_device_streak
+  FROM streak_lengths
+  GROUP BY user_id
+),
+user_span as (
+  SELECT user_id,
+         MIN(day) as first_seen_date,
+         MAX(day) as last_seen_date
+  FROM pulsepoint-dataanalytics.usercbakliwal.vendor_table4
+  GROUP BY user_id
+),
+user_totals as (
+  SELECT user_id,
+         COUNT(DISTINCT day) as num_days_active,
+         COUNT(*) as total_sessions,
+         COUNT(DISTINCT device) as distinct_devices
+  FROM pulsepoint-dataanalytics.usercbakliwal.vendor_table4
+  GROUP BY user_id
+),
+multi_device_days as (
+  SELECT user_id,
+         SUM(CASE WHEN day_distinct_devices > 1 THEN 1 ELSE 0 END) as multi_device_days
+  FROM per_day
+  GROUP BY user_id
+)
+SELECT
+  u.user_id,
+  u.num_days_active,
+  u.total_sessions,
+  td.max_device,
+  td.max_device_sessions,
+  COALESCE(tt.top_transition, '')              as top_transition,
+  COALESCE(tt.top_transition_count, 0)         as top_transition_count,
+  COALESCE(sw.device_switches, 0)              as device_switches,
+  u.distinct_devices,
+  md.multi_device_days,
+  ls.longest_same_device_streak,
+  sp.first_seen_date,
+  sp.last_seen_date
+FROM user_totals u
+JOIN top_device td         ON td.user_id = u.user_id
+LEFT JOIN top_transition tt ON tt.user_id = u.user_id
+LEFT JOIN (
+  SELECT user_id, SUM(is_switch) as device_switches
+  FROM transitions
+  GROUP BY user_id
+) sw ON sw.user_id = u.user_id
+LEFT JOIN multi_device_days md  ON md.user_id = u.user_id
+LEFT JOIN longest_streak ls      ON ls.user_id = u.user_id
+LEFT JOIN user_span sp           ON sp.user_id = u.user_id
+ORDER BY u.user_id;
+
+--------------------------------------------
+-- Pulling data from output report 
+
+select * from pulsepoint-dataanalytics.usercbakliwal.vendor_output_report;

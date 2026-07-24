@@ -1,0 +1,4 @@
+user_id,num_days_active,total_sessions,max_device,max_device_sessions,top_transition,top_transition_count,device_switches,distinct_devices,multi_device_days,longest_same_device_streak,first_seen_date,last_seen_date
+1XesY,5,17,desktop|mobile,6,tv->mobile,3,14,4,4,2,2021-01-01,2021-01-05
+2e55L,3,11,desktop,5,tv->desktop,3,10,3,2,1,2021-01-01,2021-01-03
+3qyca,3,8,mobile|tv,3,desktop->mobile|desktop->tv|mobile->desktop|mobile->mobile|mobile->tv|tv->desktop|tv->mobile,1,6,3,3,2,2021-01-02,2021-01-05

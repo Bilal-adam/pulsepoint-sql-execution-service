@@ -1,0 +1,19 @@
+day,user_id,device,vendor_batch_id,ingestion_date,region,app_version,is_internal
+2021-01-01,1XesY,tv|MOBILE,B2,2021-01-01T13:05:00,US,1.0.0,false
+2021-01-01,1XesY, desktop |desktop|TV|,B1,2021-01-01T08:00:00,US,1.0.0,false
+2021-01-02,1XesY,mobile| mobile | tv | mobile | desktop,B3,2021-01-02T09:05:00,US,1.0.1,false
+2021-01-02,1XesY,tablet|tablet|desktop,B7,2021-01-02T17:00:00,US,1.0.1,false
+2021-01-03,1XesY,mobile|tv|tv||,B4,2021-01-03T08:05:00,US,1.0.1,false
+2021-01-04,1XesY,desktop|UNKNOWN,B5,2021-01-04T15:00:00,US,1.0.2,false
+2021-01-05,1XesY,desktop| desktop |TV|mobile|desktop| mobile |mobile|,B6,2021-01-05T10:00:00,US,1.0.2,false
+2021-01-01,2e55L,tv|desktop|desktop,C2,2021-01-01T10:00:00,IN,2.0.0,false
+2021-01-01,2e55L,mobile|desktop,C1,2021-01-01T09:00:00,IN,2.0.0,false
+2021-01-02,2e55L,mobile,C3,2021-01-02T11:00:00,IN,2.0.2,false
+2021-01-03,2e55L,desktop,C4,2021-01-03T09:00:00,IN,2.0.2,false
+2021-01-03,2e55L,desktop|tv|tv|desktop|mobile|tv|desktop,C5,2021-01-03T12:00:00,IN,2.0.2,false
+2021-01-02,3qyca,tv| desktop |desktop | tv,D1,2021-01-02T07:00:00,GB,3.0.0,false
+2021-01-03,3qyca,mobile|mobile|mobile,D2,,GB,3.0.0,false
+2021-01-03,3qyca,mobile|mobile,D3,,GB,3.0.0,false
+2021-01-03,3qyca, mobile | mobile | desktop | mobile ,D4,,GB,3.0.0,false
+2021-01-05,3qyca,mobile|tv|tv|tv,D5,2021-01-05T06:00:00,GB,3.0.1,false
+2021-01-05,BOT01,desktop|mobile,Z9,2021-01-05T22:00:00,US,1.0.0,true

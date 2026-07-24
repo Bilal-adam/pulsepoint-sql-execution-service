@@ -1,0 +1,278 @@
+-- table creation 
+CREATE TABLE vendor_table3_raw (
+  business_date DATE NOT NULL,              -- vendor's event date (UTC)
+  user_id        VARCHAR(16) NOT NULL,
+  device         VARCHAR(4000),             -- messy pipe-delimited list
+  vendor_batch_id VARCHAR(32) NOT NULL,     -- multiple per day
+  ingestion_ts    DATETIME NULL,            -- may be NULL
+  region          CHAR(2) NULL,             -- e.g., US, IN
+  app_version     VARCHAR(16) NULL,
+  is_internal     TINYINT(1) DEFAULT 0      -- exclude if 1
+);
+
+
+-- data insertion 
+INSERT INTO vendor_table3_raw
+(business_date,user_id,device,vendor_batch_id,ingestion_ts,region,app_version,is_internal) VALUES
+('2021-01-01','1XesY',' desktop |desktop|TV|',                 'B1','2021-01-01 08:00:00','US','1.0.0',0),
+('2021-01-01','1XesY','tv|MOBILE',                             'B2','2021-01-01 13:05:00','US','1.0.0',0),
+('2021-01-02','1XesY','mobile| mobile | tv | mobile | desktop','B3','2021-01-02 09:05:00','US','1.0.1',0),
+('2021-01-02','1XesY','tablet|tablet|desktop',                 'B7','2021-01-02 17:00:00','US','1.0.1',0),
+('2021-01-03','1XesY','mobile|tv|tv||',                        'B4','2021-01-03 08:05:00','US','1.0.1',0),
+('2021-01-04','1XesY','desktop|UNKNOWN',                       'B5','2021-01-04 15:00:00','US','1.0.2',0),
+('2021-01-05','1XesY','desktop| desktop |TV|mobile|desktop| mobile |mobile|','B6','2021-01-05 10:00:00','US','1.0.2',0),
+
+('2021-01-01','2e55L','mobile|desktop',                        'C1','2021-01-01 09:00:00','IN','2.0.0',0),
+('2021-01-01','2e55L','tv|desktop|desktop',                    'C2','2021-01-01 10:00:00','IN','2.0.0',0),
+('2021-01-02','2e55L','mobile',                                'C3','2021-01-02 11:00:00','IN','2.0.2',0),
+('2021-01-03','2e55L','desktop',                               'C4','2021-01-03 09:00:00','IN','2.0.2',0),
+('2021-01-03','2e55L','desktop|tv|tv|desktop|mobile|tv|desktop','C5','2021-01-03 12:00:00','IN','2.0.2',0),
+
+('2021-01-02','3qyca','tv| desktop |desktop | tv',             'D1','2021-01-02 07:00:00','GB','3.0.0',0),
+('2021-01-03','3qyca','mobile|mobile|mobile',                  'D2',NULL,'GB','3.0.0',0),
+('2021-01-03','3qyca','mobile|mobile',                         'D3',NULL,'GB','3.0.0',0),
+('2021-01-03','3qyca',' mobile | mobile | desktop | mobile ',  'D4',NULL,'GB','3.0.0',0),
+('2021-01-05','3qyca','mobile|tv|tv|tv',                       'D5','2021-01-05 06:00:00','GB','3.0.1',0),
+
+('2021-01-05','BOT01','desktop|mobile',                        'Z9','2021-01-05 22:00:00','US','1.0.0',1); -- exclude
+
+
+----------------------
+-- part a , data cleaning
+/* ---------- Part A: explode, sanitize, order, consecutive-dedupe ---------- */
+
+/* 1) Explode the pipe list into tokens using JSON_TABLE after sanitizing text */
+WITH base AS (
+  SELECT
+      business_date,
+      user_id,
+      vendor_batch_id,
+      ingestion_ts,
+      region,
+      app_version,
+      /* normalize pipes: trim ends, remove spaces around |, collapse ||, keep JSON-safe */
+      REGEXP_REPLACE(
+        REGEXP_REPLACE(
+          TRIM(BOTH '|' FROM COALESCE(device,'')),
+          '\\s*\\|\\s*', '|'
+        ),
+        '\\|{2,}', '|'
+      )                                       AS device_clean
+  FROM vendor_table3_raw
+  WHERE is_internal = 0
+),
+exploded AS (
+  SELECT
+      b.business_date,
+      b.user_id,
+      b.vendor_batch_id,
+      b.ingestion_ts,
+      b.region,
+      b.app_version,
+      LOWER(TRIM(j.token))                    AS device_token,
+      j.pos                                   AS pos_in_row
+  FROM base b
+  /* Build a JSON array like ["a","b","c"] and explode it */
+  JOIN JSON_TABLE(
+        CONCAT('["', REPLACE(REPLACE(b.device_clean,'"','\\"'),'|','","'), '"]'),
+        '$[*]' COLUMNS (
+           pos  FOR ORDINALITY,
+           token TEXT PATH '$'
+        )
+  ) AS j
+  /* remove rubbish tokens */
+  WHERE NULLIF(TRIM(j.token),'') IS NOT NULL
+    AND LOWER(TRIM(j.token)) NOT IN ('unknown','na','null')
+),
+/* 2) Assign a stable order inside (user, date) – NULL ingestion_ts goes last */
+ord AS (
+  SELECT
+      e.*,
+      ROW_NUMBER() OVER (
+        PARTITION BY e.user_id, e.business_date
+        ORDER BY (e.ingestion_ts IS NULL), e.ingestion_ts, e.vendor_batch_id, e.pos_in_row
+      ) AS seq_in_day
+  FROM exploded e
+),
+/* 3) Consecutive de-dupe (keep only starts of runs) */
+dedup AS (
+  SELECT
+      o.*,
+      LAG(o.device_token) OVER (
+        PARTITION BY o.user_id, o.business_date
+        ORDER BY o.seq_in_day
+      ) AS prev_token
+  FROM ord o
+),
+kept AS (
+  SELECT *
+  FROM dedup
+  WHERE prev_token IS NULL OR prev_token <> device_token
+),
+/* 4) Re-index sessions after de-dupe */
+normalized AS (
+  SELECT
+      business_date,
+      user_id,
+      ROW_NUMBER() OVER (
+        PARTITION BY user_id, business_date
+        ORDER BY (ingestion_ts IS NULL), ingestion_ts, vendor_batch_id, seq_in_day
+      )                             AS session_idx_in_day,
+      device_token                  AS device,
+      vendor_batch_id,
+      ingestion_ts,
+      region,
+      app_version
+  FROM kept
+)
+-- materialize the cleaned one-session-per-row table
+CREATE TABLE clean_sessions AS
+SELECT * FROM normalized
+ORDER BY user_id, business_date, session_idx_in_day;
+
+
+
+---------
+/* ---------- Part B: user summary report ---------- */
+
+/* Per-day summaries (for multi_device_days) */
+WITH per_day AS (
+  SELECT user_id, business_date,
+         COUNT(*)                       AS sessions_in_day,
+         COUNT(DISTINCT device)         AS day_distinct_devices
+  FROM clean_sessions
+  GROUP BY user_id, business_date
+),
+/* Full timeline with previous device to compute transitions & streaks */
+timeline AS (
+  SELECT
+      c.*,
+      ROW_NUMBER() OVER (
+        PARTITION BY user_id
+        ORDER BY business_date, session_idx_in_day
+      ) AS global_idx,
+      LAG(device) OVER (
+        PARTITION BY user_id
+        ORDER BY business_date, session_idx_in_day
+      ) AS prev_device
+  FROM clean_sessions c
+),
+transitions AS (
+  SELECT
+      t.*,
+      CASE WHEN t.prev_device IS NOT NULL AND t.prev_device <> t.device THEN 1 ELSE 0 END AS is_switch,
+      CASE WHEN t.prev_device IS NOT NULL THEN CONCAT(t.prev_device,'→',t.device) END       AS transition
+  FROM timeline t
+),
+/* Device counts per user */
+device_counts AS (
+  SELECT user_id, device, COUNT(*) AS cnt
+  FROM clean_sessions
+  GROUP BY user_id, device
+),
+device_ranks AS (
+  SELECT
+      user_id, device, cnt,
+      DENSE_RANK() OVER (PARTITION BY user_id ORDER BY cnt DESC) AS rnk
+  FROM device_counts
+),
+top_device AS (
+  SELECT
+      user_id,
+      GROUP_CONCAT(device ORDER BY device SEPARATOR '|') AS max_device,
+      MAX(cnt)                                           AS max_device_sessions
+  FROM device_ranks
+  WHERE rnk = 1
+  GROUP BY user_id
+),
+/* Most common transition(s) */
+trans_counts AS (
+  SELECT user_id, transition, COUNT(*) AS cnt
+  FROM transitions
+  WHERE transition IS NOT NULL
+  GROUP BY user_id, transition
+),
+trans_ranks AS (
+  SELECT
+      user_id, transition, cnt,
+      DENSE_RANK() OVER (PARTITION BY user_id ORDER BY cnt DESC) AS rnk
+  FROM trans_counts
+),
+top_transition AS (
+  SELECT
+      user_id,
+      GROUP_CONCAT(transition ORDER BY transition SEPARATOR '|') AS top_transition,
+      MAX(cnt)                                                   AS top_transition_count
+  FROM trans_ranks
+  WHERE rnk = 1
+  GROUP BY user_id
+),
+/* Longest same-device streak across the full timeline */
+streak_groups AS (
+  SELECT
+      user_id, device,
+      /* start a new group whenever device changes */
+      SUM(CASE WHEN prev_device IS NULL OR prev_device <> device THEN 1 ELSE 0 END)
+          OVER (PARTITION BY user_id ORDER BY business_date, session_idx_in_day) AS grp
+  FROM transitions
+),
+streak_lengths AS (
+  SELECT user_id, device, grp, COUNT(*) AS streak_len
+  FROM streak_groups
+  GROUP BY user_id, device, grp
+),
+longest_streak AS (
+  SELECT user_id, MAX(streak_len) AS longest_same_device_streak
+  FROM streak_lengths
+  GROUP BY user_id
+),
+/* User spans and distinct device counts */
+user_span AS (
+  SELECT user_id,
+         MIN(business_date) AS first_seen_date,
+         MAX(business_date) AS last_seen_date
+  FROM clean_sessions
+  GROUP BY user_id
+),
+user_totals AS (
+  SELECT user_id,
+         COUNT(DISTINCT business_date)      AS num_days_active,
+         COUNT(*)                           AS total_sessions,
+         COUNT(DISTINCT device)             AS distinct_devices
+  FROM clean_sessions
+  GROUP BY user_id
+),
+multi_device_days AS (
+  SELECT user_id,
+         SUM(CASE WHEN day_distinct_devices > 1 THEN 1 ELSE 0 END) AS multi_device_days
+  FROM per_day
+  GROUP BY user_id
+)
+SELECT
+  u.user_id,
+  u.num_days_active,
+  u.total_sessions,
+  td.max_device,
+  td.max_device_sessions,
+  /* extras for the advanced version */
+  COALESCE(tt.top_transition, '')              AS top_transition,
+  COALESCE(tt.top_transition_count, 0)         AS top_transition_count,
+  COALESCE(sw.device_switches, 0)              AS device_switches,
+  u.distinct_devices,
+  md.multi_device_days,
+  ls.longest_same_device_streak,
+  sp.first_seen_date,
+  sp.last_seen_date
+FROM user_totals u
+JOIN top_device td         ON td.user_id = u.user_id
+LEFT JOIN top_transition tt ON tt.user_id = u.user_id
+LEFT JOIN (
+  SELECT user_id, SUM(is_switch) AS device_switches
+  FROM transitions
+  GROUP BY user_id
+) sw ON sw.user_id = u.user_id
+LEFT JOIN multi_device_days md  ON md.user_id = u.user_id
+LEFT JOIN longest_streak ls      ON ls.user_id = u.user_id
+LEFT JOIN user_span sp           ON sp.user_id = u.user_id
+ORDER BY u.user_id;
+

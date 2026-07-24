@@ -1,0 +1,105 @@
+We receive this data from a vendor multiple times a day. We do not have control over how it is structured. Each row represents a (user_id, day, vendor_batch) with a pipe delimited string of devices.
+Each device mentioned represents one session. new devices are added frequently and daily session counts can reach 2000+.
+
+We sometimes ask for an hourly report, but the feed may not contain hours. Your logic must still work (treat missing hours as unknown and keep ordering stable). Final deliverable here should be user level.
+
+------
+
+Input table: vendor_table3_raw Columns details:
+1. day (DATE): User event date (UTC)
+2. user_id (STRING): user key
+3. device (STRING): pipe delimited devices for that batch, like - 'desktop| tv |mobile||tv'
+4. vendor_batch_id (STRING): unique batch identifier for the day, larger ID does not means later
+5. ingestion_date (DATETIME, nullable): when we received the batch and it may be NULL
+6. region (STRING, optional): Region of User
+7. app_version (STRING, optional): App version of the device user was using
+8. is_internal (BOOL, default FALSE): internal/bot traffic. exclude rows where is_internal = TRUE
+
+Points:
+1. Treat missing hours as unknown as your ordering must still be deterministic (use ingestion_date NULLS LAST)
+2. Avoid loops/UDFs as we expect up to 2000 tokens in a single delimited string
+3. New devices may appear so, do not hardcode device lists
+4. You must check device values consistently before any metrics are computed
+
+------
+
+Device Column Cleaning:
+1. Trim whitespace around values
+2. Make it lower case
+3. Ignore empty values introduced by repeated pipes
+4. Drop values equal to unknown, na, or null after trimming/lower casing
+5. Do not map/rename devices beyond the steps above. New device strings must pass through unchanged after normalization (still lower cased)
+6. Pipe hygiene (row level cleanup): Normalize spaces around | and collapse repeated pipes (|| -> |) before splitting
+
+------
+
+Ordering rule: Within each (user_id, day) you must create a single deterministic sequence of tokens across all batches for that day. Use this order everywhere it is required (deduping, per day session indexing, and cross day timelines).Sort keys inside a day (in this exact order):
+1. ingestion_date with NULLS LAST (rows with NULL ingestion_date must be placed after rows with a timestamp)
+2. vendor_batch_id ascending (string comparison)
+3. Original device value position within the row (1, 2, 3,... after you split)
+4. This yields a stable within day sequence even when hours are missing or batches arrive out of order
+
+------
+
+Consecutive deduping rule:
+1. After establishing the within day order above, remove only consecutive device duplicates. Example: desktop|tv|tv|desktop|mobile|tv|desktop -> desktop|tv|desktop|mobile|tv|desktop.
+2. Equality is based on the sanitized token (after trim + lower case)
+3. Deduping is per day for the normalized sessions table; for cross day metrics you will later connect days into a single user timeline
+
+------
+
+Intermediate Table Creation: Normalized input table as one row per session after consecutive dedupe. Create a CTE named vendor_table4. It must contain exactly columns as :
+1. day (DATE)
+2. user_id (STRING)
+3. session_idx_in_day (INT64): 1,2,...N after consecutive dedupe, ordered by the Ordering rules above
+4. device (STRING): sanitized device for the kept token
+5. vendor_batch_id (STRING): from the source row where this session originated
+6. ingestion_date (DATETIME)
+7. region (STRING)
+8. app_version (STRING)
+
+Intermediate conditions:
+1. Exclude any rows where is_internal = TRUE before processing
+2. session_idx_in_day must be contiguous with no gaps
+3. Multiple batches per day for the same user must be merged into one ordered, deduped sequence
+
+------
+
+In the Output report, there should be one row per user_id with following columns:
+1. num_days_active: Count of distinct active days
+2. total_sessions: total count after consecutive dedupe
+3. max_device: the devices with the highest session count for the user. If there is a tie, pipe join the tied devices in alphabetical order like desktop|mobile
+4. max_device_sessions: the session count corresponding to max_device
+5. device_switches: across the full user timeline (ordered by day, then session_idx_in_day), count how many times consecutive sessions use different devices
+6. top_transition: the most frequent adjacent from -> to device pair across the full timeline like mobile->desktop. Count transitions between adjacent kept sessions only (after per day dedupe).If ties, pipe join the tied transitions in alphabetical order
+7. distinct_devices: distinct device count used by the user post cleaning
+8. multi_device_days: number of days where the user used more than one distinct device (evaluate distinct devices after per day dedupe)
+9. longest_same_device_streak: the maximum run length of the same device across the full timeline (this streak may cross day boundaries)
+10. first_seen_date: Day on which user was first seen
+11. last_seen_date: Day on which user was last seen
+
+------
+
+Constraints & expectations:
+1. Platform: MYSQL
+2. Scalability: Assume up to 2,000 tokens in a single device string and tens of millions of rows overall
+3. Determinism: Results must be identical on repeated runs given the same input (no nondeterministic ordering)
+4. No hard coding: Do not enumerate device names or assume a fixed device list
+5. Exclusions: Rows with is_internal = TRUE must never contribute to any output
+6. Robustness to missing hours: If ingestion_date is missing, your ordering must still be correct because of the explicit NULLS LAST to vendor_batch_id to token position sort
+
+------
+
+Clarifications:
+1. Consecutive dedupe is not DISTINCT. You must only remove runs of the same device after establishing order and non adjacent duplicates must remain in data
+2. Ordering matters everywhere. Use the same within day ordering for dedupe and session_idx_in_day, and the same cross day ordering (date, then index) for transitions, switches, and deivce streaks
+3. Ties must be joined, not broken. For max_device and top_transition, never pick arbitrarily. join tied values using | and sort alphabetically
+4. Do not fabricate hours. The hourly mention is intentionally misleading; the final report is user level across the full range, and per day indexing is sufficient
+
+------
+
+What we're evaluating:
+1. Ability to translate messy business rules into precise SQL transformations
+2. Correct use of string cleaning, tokenization, window functions, and consecutive run logic
+3. Deterministic, scalable design suitable for MYSQL
+4. Clear reasoning about tie handling, ordering, and boundary cases (NULL timestamps, repeated pipes, unknown tokens)
