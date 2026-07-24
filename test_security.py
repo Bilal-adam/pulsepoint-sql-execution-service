@@ -192,5 +192,36 @@ check("blocked intermediate -> diagnostic status 'blocked'",
       (resp.get("intermediate_diagnostic") or {}).get("status") == "blocked")
 
 
+# =========================================================================
+# CLI exit codes: 0 pass, 1 fail, 2 query_error, 3 blocked.
+# =========================================================================
+import subprocess
+
+print("\nCLI exit codes:")
+
+CORRECT_BASIC = (
+    "SELECT user_id, count(DISTINCT day) AS num_days_active, "
+    "min(day) AS first_seen_date, max(day) AS last_seen_date "
+    "FROM vendor_table3_raw WHERE NOT is_internal GROUP BY user_id"
+)
+WRONG_BASIC = CORRECT_BASIC.replace("count(DISTINCT day)", "count(DISTINCT day) + 1")
+
+
+def cli_exit(sql, milestone="basic"):
+    p = subprocess.run(
+        [sys.executable, "run_query.py", "--milestone", milestone, "--sql", sql],
+        capture_output=True, text=True,
+    )
+    return p.returncode
+
+
+check("correct query -> exit 0 (pass)", cli_exit(CORRECT_BASIC) == 0)
+check("wrong values -> exit 1 (fail)", cli_exit(WRONG_BASIC) == 1)
+check("syntax error -> exit 2 (query_error)", cli_exit("SELExT 1") == 2)
+check("DROP -> exit 3 (blocked)", cli_exit("DROP TABLE vendor_table3_raw") == 3)
+check("file read -> exit 3 (blocked)",
+      cli_exit("SELECT * FROM read_csv('expected/final_report.csv')") == 3)
+
+
 print("\n" + ("ALL PASSED" if all(results) else "FAILURES PRESENT"))
 sys.exit(0 if all(results) else 1)

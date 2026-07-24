@@ -46,7 +46,7 @@ output against `vendor_table4` (a warning, never a hard failure):
     --file candidate_report.sql --intermediate-file candidate_clean.sql
 ```
 
-Exit codes: `0` pass, `1` fail, `2` query error.
+Exit codes: `0` pass, `1` fail, `2` query error (SQL bug), `3` blocked (guardrail).
 
 ## HTTP API (local)
 

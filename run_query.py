@@ -404,6 +404,9 @@ def main():
 
     try:
         final_res = grade_final_report(con, report_sql, args.milestone, args.expected_dir)
+    except GuardrailError as e:
+        print(f"BLOCKED (final report): {e}", file=sys.stderr)
+        sys.exit(3)
     except duckdb.Error as e:
         print(f"QUERY ERROR (final report): {type(e).__name__}: {e}", file=sys.stderr)
         sys.exit(2)
@@ -414,6 +417,10 @@ def main():
         inter_sql = _read_sql(args.intermediate_sql, args.intermediate_file)
         try:
             inter_res = grade_intermediate(con, inter_sql, args.expected_dir)
+        except GuardrailError as e:
+            # Diagnostic is optional: report and continue, don't exit.
+            print(f"BLOCKED (intermediate diagnostic): {e}", file=sys.stderr)
+            inter_res = None
         except duckdb.Error as e:
             print(f"QUERY ERROR (intermediate diagnostic): {type(e).__name__}: {e}", file=sys.stderr)
             inter_res = None
