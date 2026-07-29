@@ -66,6 +66,10 @@ class GradeRequest(BaseModel):
     intermediate_sql: Optional[str] = None
 
 
+class RunRequest(BaseModel):
+    sql: str
+
+
 def _key_to_obj(key_cols, key):
     """Render a row-key tuple as {column: value} for readable JSON."""
     return {c: v for c, v in zip(key_cols, key)}
@@ -126,9 +130,50 @@ def _failure_status(e):
 QUERY_FAILURES = (engine.GuardrailError, duckdb.Error)
 
 
+def _json_cell(v):
+    """Coerce one DuckDB result cell into something FastAPI's JSON encoder can
+    serialize. Primitives pass through; dates/timestamps/Decimals and any other
+    exotic type are stringified so the response never fails to encode."""
+    if v is None or isinstance(v, (bool, int, float, str)):
+        return v
+    return str(v)
+
+
 @app.get("/health")
 def health():
     return {"status": "ok"}
+
+
+@app.post("/run", dependencies=[Depends(require_api_key)])
+def run(req: RunRequest):
+    """Run a candidate query and return its result set — no grading/comparison.
+
+    Backs the candidate-facing "run and iterate" editor. Candidate SQL goes
+    through the exact same guardrails as /grade (file access disabled, read-only,
+    timeout) via engine.run_candidate_query. Failures are classified the same
+    way: a guardrail block -> "blocked", a genuine DuckDB error -> "query_error".
+    Auth matches /grade (X-API-Key) for consistency, even though no answer keys
+    are echoed here.
+    """
+    con = engine.load_dataset()
+    try:
+        try:
+            columns, rows = engine.run_candidate_query(con, req.sql)
+        except QUERY_FAILURES as e:
+            return {
+                "status": _failure_status(e),
+                "columns": [],
+                "rows": [],
+                "error": _err_msg(e),
+            }
+        return {
+            "status": "ok",
+            "columns": columns,
+            "rows": [[_json_cell(v) for v in row] for row in rows],
+            "error": None,
+        }
+    finally:
+        con.close()
 
 
 @app.post("/grade", dependencies=[Depends(require_api_key)])
