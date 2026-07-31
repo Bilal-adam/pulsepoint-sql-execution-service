@@ -1,0 +1,26 @@
+services:
+  - type: web
+    name: pulsepoint-sql-execution-service
+    runtime: python
+    plan: starter
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app:app --host 0.0.0.0 --port $PORT
+    envVars:
+      - key: PULSEPOINT_API_KEY
+        sync: false
+
+  - type: web
+    name: pulsepoint-sql-frontend
+    runtime: node
+    repo: https://github.com/Bilal-adam/pulsepoint-sql-frontend.git
+    plan: starter
+    buildCommand: npm install --include=dev && npm run build
+    startCommand: npm start
+    envVars:
+      - key: PULSEPOINT_API_KEY
+        sync: false
+      - key: PULSEPOINT_API_BASE_URL
+        fromService:
+          type: web
+          name: pulsepoint-sql-execution-service
+          property: hostport
