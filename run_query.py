@@ -153,6 +153,54 @@ def load_dataset(csv_path=RAW_CSV, table=RAW_TABLE, columns=RAW_COLUMNS, secure=
         f"SELECT * FROM read_csv('{csv_path}', header=true, "
         f"columns={_columns_struct(columns)}, nullstr='')"
     )
+
+    # Additional reference datasets for the screening-stage Dify bot (candidates
+    # run ad-hoc SQL against these). These are always present alongside
+    # vendor_table3_raw and do not affect grading. Built from inline VALUES so
+    # they need no CSV files or extra dependencies. Declared as CREATE TABLE
+    # (typed columns) + INSERT so each table keeps the exact column names/types
+    # below (DuckDB's CTAS does not accept a column-definition list).
+    con.execute(
+        "CREATE TABLE transactions "
+        "(transaction_id VARCHAR, customer_id VARCHAR, amount DOUBLE, transaction_date DATE)"
+    )
+    con.execute(
+        "INSERT INTO transactions VALUES "
+        "('101','C1',250.00, DATE '2024-01-03'), "
+        "('102','C1',90.00,  DATE '2024-01-05'), "
+        "('103','C2',400.00, DATE '2024-01-04'), "
+        "('104','C2',150.00, DATE '2024-01-04')"
+    )
+    con.execute(
+        "CREATE TABLE sales_reps (rep_id VARCHAR, region VARCHAR, total_sales INTEGER)"
+    )
+    con.execute(
+        "INSERT INTO sales_reps VALUES "
+        "('R1','West',50000), "
+        "('R2','West',50000), "
+        "('R3','West',42000), "
+        "('R4','East',61000)"
+    )
+    con.execute(
+        "CREATE TABLE user_profiles (user_id VARCHAR, tags VARCHAR)"
+    )
+    con.execute(
+        "INSERT INTO user_profiles VALUES "
+        "('U1','python|sql|excel'), "
+        "('U2','sql|tableau'), "
+        "('U3','python|sql')"
+    )
+    con.execute(
+        "CREATE TABLE exam_scores (student_id VARCHAR, class_id VARCHAR, score INTEGER)"
+    )
+    con.execute(
+        "INSERT INTO exam_scores VALUES "
+        "('S1','C1',95), "
+        "('S2','C1',95), "
+        "('S3','C1',88), "
+        "('S4','C1',80)"
+    )
+
     if secure:
         _lock_down(con)
     return con
