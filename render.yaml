@@ -2,7 +2,7 @@ services:
   - type: web
     name: pulsepoint-sql-execution-service
     runtime: python
-    plan: starter
+    plan: free
     buildCommand: pip install -r requirements.txt
     startCommand: uvicorn app:app --host 0.0.0.0 --port $PORT
     envVars:
@@ -13,7 +13,7 @@ services:
     name: pulsepoint-sql-frontend
     runtime: node
     repo: https://github.com/Bilal-adam/pulsepoint-sql-frontend.git
-    plan: starter
+    plan: free
     buildCommand: npm install --include=dev && npm run build
     startCommand: npm start
     envVars:
