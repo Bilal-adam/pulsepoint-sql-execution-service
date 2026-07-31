@@ -20,7 +20,4 @@ services:
       - key: PULSEPOINT_API_KEY
         sync: false
       - key: PULSEPOINT_API_BASE_URL
-        fromService:
-          type: web
-          name: pulsepoint-sql-execution-service
-          property: hostport
+        sync: false
