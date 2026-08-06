@@ -26,18 +26,100 @@ unauthenticated public endpoint would leak the answer keys. If PULSEPOINT_API_KE
 is unset, /grade fails closed with 503. /health needs no key.
 """
 import hmac
+import ipaddress
 import os
 from typing import Literal, Optional
 
 import duckdb
 from fastapi import Depends, FastAPI, Header, HTTPException
 from pydantic import BaseModel
+from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.responses import JSONResponse
 
 import run_query as engine
 
 app = FastAPI(title="PulsePoint SQL Grading API", version="1.1.0")
 
 API_KEY_HEADER = "X-API-Key"
+
+# ---------------------------------------------------------------------------
+# Request size limit — defense-in-depth for direct callers that bypass the
+# frontend BFF (which applies its own 256kb express.json limit).
+# ---------------------------------------------------------------------------
+MAX_BODY_BYTES = int(os.environ.get("PULSEPOINT_MAX_BODY_BYTES", 10 * 1024))
+
+
+class BodySizeLimitMiddleware(BaseHTTPMiddleware):
+    """Reject oversized request bodies with 413 before any body is read.
+
+    Checks Content-Length only (fast, no body read). Acceptable here because
+    DuckDB/uvicorn already reject truncated or mismatched bodies naturally, and
+    candidate SQL is never sent chunked-transfer-encoded from server.js.
+    """
+
+    async def dispatch(self, request, call_next):
+        content_length = request.headers.get("content-length")
+        if content_length is not None and int(content_length) > MAX_BODY_BYTES:
+            return JSONResponse(
+                status_code=413,
+                content={"error": "Request body too large."},
+            )
+        return await call_next(request)
+
+
+# ---------------------------------------------------------------------------
+# IP-range observation — LOG ONLY by default ("crawl, walk, run").
+#
+# The CIDRs below are Render's Oregon-region shared outbound ranges (the same
+# ones sent to Sanjeeb Lenka for the Athena YouTrack ticket). They are shared
+# with other Render customers in the region, so they are NOT an exclusive
+# identity for this frontend — which is exactly why enforcement stays off until
+# real logs confirm the ranges are stable and correct.
+# ---------------------------------------------------------------------------
+ALLOWED_CIDRS = [
+    c.strip()
+    for c in os.environ.get(
+        "PULSEPOINT_ALLOWED_CIDRS", "74.220.48.0/24,74.220.56.0/24"
+    ).split(",")
+    if c.strip()
+]
+ENFORCE_IP_ALLOWLIST = (
+    os.environ.get("PULSEPOINT_ENFORCE_IP_ALLOWLIST", "false").lower() == "true"
+)
+
+
+def _client_in_allowed_ranges(client_ip: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(client_ip)
+    except ValueError:
+        return False
+    return any(ip in ipaddress.ip_network(cidr) for cidr in ALLOWED_CIDRS)
+
+
+class IpAllowlistMiddleware(BaseHTTPMiddleware):
+    """Log every out-of-range caller; only block when explicitly enforced.
+
+    /health is exempt entirely so Render's own health checks can never be
+    blocked once enforcement is eventually turned on.
+    """
+
+    async def dispatch(self, request, call_next):
+        if request.url.path == "/health":
+            return await call_next(request)
+
+        client_ip = request.client.host if request.client else None
+        in_range = client_ip and _client_in_allowed_ranges(client_ip)
+        if not in_range:
+            print(
+                f"[ip-allowlist] out-of-range request from {client_ip} to {request.url.path}"
+            )
+            if ENFORCE_IP_ALLOWLIST:
+                return JSONResponse(status_code=403, content={"error": "Forbidden."})
+        return await call_next(request)
+
+
+app.add_middleware(BodySizeLimitMiddleware)
+app.add_middleware(IpAllowlistMiddleware)
 
 
 def require_api_key(x_api_key: Optional[str] = Header(default=None, alias=API_KEY_HEADER)):
