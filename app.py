@@ -214,7 +214,7 @@ def _failure_status(e):
 
 # Errors that mean "this candidate query did not produce a result set":
 # guardrail blocks (GuardrailError) plus genuine DuckDB errors.
-QUERY_FAILURES = (engine.GuardrailError, duckdb.Error)
+QUERY_FAILURES = (engine.GuardrailError, duckdb.Error, engine.NoResultProduced)
 
 
 def _json_cell(v):

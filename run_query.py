@@ -53,6 +53,13 @@ class DisallowedStatement(GuardrailError):
 class FileAccessBlocked(GuardrailError):
     """Candidate query tried to access the filesystem (file access is disabled)."""
 
+
+class NoResultProduced(Exception):
+    """Raised when a query executes without error but produces no result set
+    (e.g. a comment-only statement, or a no-op that DuckDB doesn't return a
+    relation for). Classified as query_error, not blocked."""
+    pass
+
 RAW_CSV = "data/vendor_table3_raw.csv"
 RAW_TABLE = "vendor_table3_raw"
 EXPECTED_DIR = "expected"
@@ -210,6 +217,8 @@ def run_query(con, sql):
     """Execute arbitrary SQL and return (column_names, rows). Trusted callers
     only (no guardrails) — candidate SQL must go through run_candidate_query."""
     rel = con.execute(sql)
+    if rel is None:
+        return [], []
     columns = [d[0] for d in rel.description] if rel.description else []
     rows = rel.fetchall()
     return columns, rows
@@ -260,6 +269,11 @@ def run_candidate_query(con, sql, timeout=None):
     def work():
         try:
             rel = con.execute(sql)
+            if rel is None:
+                raise NoResultProduced(
+                    "Query did not produce a result set. Make sure your query "
+                    "includes a SELECT statement that returns rows."
+                )
             box["columns"] = [d[0] for d in rel.description] if rel.description else []
             box["rows"] = rel.fetchall()
         except BaseException as e:  # capture DuckDB errors and the interrupt
