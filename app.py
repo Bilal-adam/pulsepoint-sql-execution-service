@@ -46,7 +46,12 @@ API_KEY_HEADER = "X-API-Key"
 # Request size limit — defense-in-depth for direct callers that bypass the
 # frontend BFF (which applies its own 256kb express.json limit).
 # ---------------------------------------------------------------------------
-MAX_BODY_BYTES = int(os.environ.get("PULSEPOINT_MAX_BODY_BYTES", 10 * 1024))
+# 16KB, not 10KB: the frontend BFF accepts candidate SQL up to SQL_MAX_LENGTH
+# (10000 chars), and that SQL is forwarded inside a JSON envelope alongside
+# `milestone` and an optional `intermediate_sql`. At a 10KB body limit a
+# submission the BFF had already accepted could still be rejected here with a
+# false 413, so the two limits are set to compose rather than conflict.
+MAX_BODY_BYTES = int(os.environ.get("PULSEPOINT_MAX_BODY_BYTES", 16 * 1024))
 
 
 class BodySizeLimitMiddleware(BaseHTTPMiddleware):
