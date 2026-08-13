@@ -22,6 +22,7 @@ Add the optional intermediate cleaning/dedup diagnostic (vs vendor_table4):
 import argparse
 import csv
 import os
+import re
 import sys
 import threading
 
@@ -231,6 +232,70 @@ def run_query(con, sql):
     return columns, rows
 
 
+_STRING_LITERAL_OR_COMMENT_RE = re.compile(
+    r"'(?:[^'\\]|\\.)*'"       # single-quoted string
+    r"|\"(?:[^\"\\]|\\.)*\""   # double-quoted string
+    r"|--[^\n]*"               # line comment
+    r"|/\*.*?\*/",             # block comment
+    re.DOTALL,
+)
+
+# BigQuery-only function names with no MySQL equivalent naming. Deliberately
+# narrow: the SAFE_* family of error-suppressing arithmetic/cast functions has
+# no MySQL counterpart at all, so matching one of these names is unambiguous.
+_BIGQUERY_ONLY_FUNCTIONS = (
+    "SAFE_DIVIDE",
+    "SAFE_CAST",
+    "SAFE_ADD",
+    "SAFE_SUBTRACT",
+    "SAFE_MULTIPLY",
+    "SAFE_NEGATE",
+)
+
+_PG_CAST_RE = re.compile(r"::\s*[A-Za-z_]\w*")
+_PG_ILIKE_RE = re.compile(r"(?i)\bILIKE\b")
+_PG_RETURNING_RE = re.compile(r"(?i)\bRETURNING\b")
+# BigQuery fully-qualified `project.dataset.table` backtick ref: exactly the
+# three dot-separated segments inside a single pair of backticks. Standard
+# MySQL backtick identifiers never contain a dot, so any dot inside backticks
+# is already suspicious; requiring two dots (three segments) keeps this to
+# the unambiguous BigQuery shape rather than flagging every stray dot.
+_BQ_BACKTICK_REF_RE = re.compile(r"`[\w-]+\.[\w-]+\.[\w-]+`")
+
+
+def detect_non_mysql_dialect(sql):
+    """Best-effort, low-false-positive scan for unambiguous non-MySQL syntax
+    markers (PostgreSQL/BigQuery-isms). Returns a short human-readable reason
+    string if a high-confidence marker is found, else None.
+
+    Deliberately conservative: only flags syntax that is never valid MySQL.
+    Anything ambiguous (standard single-identifier backtick quoting,
+    LIMIT/OFFSET, ordinary JOIN/GROUP BY/subqueries, EXTRACT(... FROM ...),
+    etc.) is left alone -- a false positive here would reject a legitimate
+    candidate's correct MySQL query, which is worse than missing an obvious
+    dialect mistake.
+
+    This is a text-only lint (no SQL parsing), so string literals and
+    comments are blanked out first to avoid matching a dialect keyword that
+    only appears inside candidate data or a comment.
+    """
+    clean = _STRING_LITERAL_OR_COMMENT_RE.sub(" ", sql)
+
+    if _PG_CAST_RE.search(clean):
+        return "PostgreSQL-only `::type` cast syntax"
+    if _PG_ILIKE_RE.search(clean):
+        return "PostgreSQL-only ILIKE operator"
+    if _PG_RETURNING_RE.search(clean):
+        return "PostgreSQL-only RETURNING clause"
+    if _BQ_BACKTICK_REF_RE.search(clean):
+        return "BigQuery-style fully-qualified `project.dataset.table` backtick reference"
+    for fn in _BIGQUERY_ONLY_FUNCTIONS:
+        if re.search(rf"(?i)\b{fn}\s*\(", clean):
+            return f"BigQuery-only function {fn}()"
+
+    return None
+
+
 def _assert_read_only(con, sql):
     """Reject candidate SQL that contains any non-SELECT statement.
 
@@ -267,6 +332,16 @@ def run_candidate_query(con, sql, timeout=None):
         timeout = DEFAULT_QUERY_TIMEOUT_S
 
     _assert_read_only(con, sql)
+
+    # Dialect lint: an obvious non-MySQL syntax marker (Postgres/BigQuery-ism)
+    # is a candidate mistake, not a policy violation, so it's raised as a
+    # plain duckdb.Error (query_error) rather than a GuardrailError (blocked).
+    dialect_reason = detect_non_mysql_dialect(sql)
+    if dialect_reason:
+        raise duckdb.Error(
+            f"This looks like non-MySQL syntax ({dialect_reason}). This exercise "
+            f"uses standard MySQL syntax — please rewrite your query accordingly."
+        )
 
     # DuckDB has no statement timeout, so run in a worker thread and interrupt
     # it from here if it overruns. The connection is single-use per request, so
