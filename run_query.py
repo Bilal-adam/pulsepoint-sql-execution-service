@@ -198,14 +198,14 @@ def load_dataset(csv_path=RAW_CSV, table=RAW_TABLE, columns=RAW_COLUMNS, secure=
         "('U3','python|sql')"
     )
     con.execute(
-        "CREATE TABLE exam_scores (student_id VARCHAR, class_id VARCHAR, score INTEGER)"
+        "CREATE TABLE user_signups (signup_id INTEGER, email VARCHAR, signup_date DATE)"
     )
     con.execute(
-        "INSERT INTO exam_scores VALUES "
-        "('S1','C1',95), "
-        "('S2','C1',95), "
-        "('S3','C1',88), "
-        "('S4','C1',80)"
+        "INSERT INTO user_signups VALUES "
+        "(1,'a@example.com', DATE '2024-01-01'), "
+        "(2,'b@example.com', DATE '2024-01-02'), "
+        "(3,'a@example.com', DATE '2024-01-05'), "
+        "(4,'c@example.com', DATE '2024-01-03')"
     )
 
     if secure:
