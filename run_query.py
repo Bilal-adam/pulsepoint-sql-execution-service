@@ -167,16 +167,23 @@ def load_dataset(csv_path=RAW_CSV, table=RAW_TABLE, columns=RAW_COLUMNS, secure=
     # they need no CSV files or extra dependencies. Declared as CREATE TABLE
     # (typed columns) + INSERT so each table keeps the exact column names/types
     # below (DuckDB's CTAS does not accept a column-definition list).
+    # Section 6 item 3 fix: this table's real column types must match what
+    # candidates are told in server.js's problem bank (EXPECTED_TYPES.A —
+    # "transaction_id = INTEGER, amount = DECIMAL"). It previously declared
+    # transaction_id VARCHAR and amount DOUBLE — the DOUBLE mismatch is the
+    # actual cause of Charchit's "150 in one panel, 150.00 in another" report
+    # (DOUBLE drops trailing zeros on display; DECIMAL does not). Fixed both
+    # mismatches together since they're the same two lines.
     con.execute(
         "CREATE TABLE transactions "
-        "(transaction_id VARCHAR, customer_id VARCHAR, amount DOUBLE, transaction_date DATE)"
+        "(transaction_id INTEGER, customer_id VARCHAR, amount DECIMAL(10,2), transaction_date DATE)"
     )
     con.execute(
         "INSERT INTO transactions VALUES "
-        "('101','C1',250.00, DATE '2024-01-03'), "
-        "('102','C1',90.00,  DATE '2024-01-05'), "
-        "('103','C2',400.00, DATE '2024-01-04'), "
-        "('104','C2',150.00, DATE '2024-01-04')"
+        "(101,'C1',250.00, DATE '2024-01-03'), "
+        "(102,'C1',90.00,  DATE '2024-01-05'), "
+        "(103,'C2',400.00, DATE '2024-01-04'), "
+        "(104,'C2',150.00, DATE '2024-01-04')"
     )
     con.execute(
         "CREATE TABLE sales_reps (rep_id VARCHAR, region VARCHAR, total_sales INTEGER)"
